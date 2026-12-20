@@ -38,6 +38,7 @@ class Fleet:
         self.order = {}
         self.planned = set()
         self.summary = None
+        self.names = []
         if initial is None:
             return
         for role in ("feed", "scanner", "ops"):
@@ -84,13 +85,13 @@ class Fleet:
         released = self.releases[body["package"]]
         conflict(body["version"] in released, "already_released")
         released.add(body["version"])
+        self.covered(body["package"], body["version"])
         return 201, {"release": body}
 
     def covered(self, pkg, v):
         cache = self.matches[pkg]
         if v not in cache:
-            cache[v] = frozenset(aid for aid, adv in self.by_package[pkg].items()
-                                 if affected(adv, v))
+            cache[v] = {aid for aid, adv in self.by_package[pkg].items() if affected(adv, v)}
         return cache[v]
 
     def do_advisories(self, _, body, day):
@@ -100,10 +101,12 @@ class Fleet:
         adv["published_day"] = adv.pop("day")
         adv["exploited_day"] = None
         self.advisories[aid] = self.by_package[pkg][aid] = adv
-        self.matches[pkg].clear()
+        for v, matches in self.matches[pkg].items():
+            if affected(adv, v):
+                matches.add(aid)
         dates = day, deadline(day, adv["severity"])
         for dep, installed in self.inventory.items():
-            if pkg in installed and affected(adv, installed[pkg]):
+            if pkg in installed and aid in self.matches[pkg][installed[pkg]]:
                 self.open[dep][aid] = dates
                 self.order.pop(dep, None)
         return 201, {"advisory": adv}
@@ -168,7 +171,7 @@ class Fleet:
                     alternatives = {}
                     for v in sorted(self.releases[pkg], key=version):
                         if version(v) > version(current):
-                            target = self.covered(pkg, v)
+                            target = frozenset(self.covered(pkg, v))
                             if exposed - target:
                                 alternatives.setdefault(target, v)
                     offers[pair] = [(v, exposed - target,
