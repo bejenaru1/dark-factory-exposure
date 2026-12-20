@@ -1,0 +1,240 @@
+"""Fleet projection. Only the journal owner mutates this object, in request order."""
+from collections import defaultdict
+from bisect import bisect_right
+import re
+
+from validation import conflict, identifier, known, require, version
+
+
+def deadline(start, severity):
+    return start + (7 if severity >= 90 else 30 if severity >= 70 else
+                    90 if severity >= 40 else 180)
+
+
+def affected(advisory, installed):
+    v = version(installed)
+    return any((r["introduced"] is None or version(r["introduced"]) <= v)
+               and (r["fixed"] is None or v < version(r["fixed"]))
+               for r in advisory["ranges"])
+
+
+def impact(advisory):
+    return advisory["severity"] * (10 if advisory["exploited_day"] is not None else 1)
+
+
+class Fleet:
+    def __init__(self, initial=None):
+        self.day = 0
+        self.callers = {}
+        self.tokens = {}
+        self.retired = set()
+        self.deployments = {}
+        self.inventory = {}
+        self.releases = defaultdict(set)
+        self.advisories = {}
+        self.by_package = defaultdict(dict)
+        self.matches = defaultdict(dict)
+        self.open = {}
+        self.order = {}
+        self.planned = set()
+        self.summary = None
+        if initial is None:
+            return
+        for role in ("feed", "scanner", "ops"):
+            self.tokens[role, None] = initial[role + "_token"]
+        for team in initial["teams"]:
+            self.tokens["team", team["team_id"]] = team["token"]
+        self.callers = {val: caller for caller, val in self.tokens.items()}
+        for dep in initial["deployments"]:
+            name = dep["deployment_id"]
+            self.deployments[name] = dict(dep, packages=[], last_scan_day=None)
+            self.inventory[name] = {}
+            self.open[name] = {}
+        self.names = sorted(self.deployments)
+
+    def check_path(self, action, name, team):
+        if action in ("deployment", "scans", "changes"):
+            dep = self.deployments.get(name)
+            known(dep and (team is None or dep["team_id"] == team))
+        elif action in ("advisory", "exploited"):
+            known(name in self.advisories)
+
+    def write(self, action, name, body):
+        day = body["day"]
+        conflict(day < self.day, "stale_time")
+        # Each operation resolves possible state conflicts before modifying the projection.
+        status, response = getattr(self, "do_" + action)(name, body, day)
+        self.day = day
+        self.summary = None
+        return status, response
+
+    def do_tokens(self, _, body, day):
+        caller = (body.get("role", "team"), body.get("team_id"))
+        known(caller in self.tokens)
+        new = body["token"]
+        conflict(new in self.callers or new in self.retired, "token_taken")
+        old = self.tokens[caller]
+        del self.callers[old]
+        self.retired.add(old)
+        self.tokens[caller] = new
+        self.callers[new] = caller
+        return 200, {"token": {k: v for k, v in body.items() if k != "token"}}
+
+    def do_releases(self, _, body, day):
+        released = self.releases[body["package"]]
+        conflict(body["version"] in released, "already_released")
+        released.add(body["version"])
+        return 201, {"release": body}
+
+    def covered(self, pkg, v):
+        cache = self.matches[pkg]
+        if v not in cache:
+            cache[v] = frozenset(aid for aid, adv in self.by_package[pkg].items()
+                                 if affected(adv, v))
+        return cache[v]
+
+    def do_advisories(self, _, body, day):
+        aid, pkg = body["advisory_id"], body["package"]
+        conflict(aid in self.advisories, "already_exists")
+        adv = body.copy()
+        adv["published_day"] = adv.pop("day")
+        adv["exploited_day"] = None
+        self.advisories[aid] = self.by_package[pkg][aid] = adv
+        self.matches[pkg].clear()
+        dates = day, deadline(day, adv["severity"])
+        for dep, installed in self.inventory.items():
+            if pkg in installed and affected(adv, installed[pkg]):
+                self.open[dep][aid] = dates
+                self.order.pop(dep, None)
+        return 201, {"advisory": adv}
+
+    def do_exploited(self, aid, body, day):
+        adv = self.advisories[aid]
+        conflict(adv["exploited_day"] is not None, "already_exploited")
+        adv["exploited_day"] = day
+        return 200, {"advisory": adv}
+
+    def do_scans(self, dep, body, day):
+        now = {p["package"]: p["version"] for p in body["packages"]}
+        conflict(any(v not in self.releases.get(pkg, ()) for pkg, v in now.items()),
+                 "unknown_release")
+        previous = self.inventory[dep]
+        for pkg in previous.keys() | now.keys():
+            if previous.get(pkg) == now.get(pkg):
+                continue
+            before = self.covered(pkg, previous[pkg]) if pkg in previous else frozenset()
+            after = self.covered(pkg, now[pkg]) if pkg in now else frozenset()
+            if before != after:
+                self.order.pop(dep, None)
+                for aid in before - after:
+                    del self.open[dep][aid]
+                for aid in after - before:
+                    self.open[dep][aid] = day, deadline(day, self.advisories[aid]["severity"])
+        self.inventory[dep] = now
+        record = self.deployments[dep]
+        record.update(packages=sorted(body["packages"], key=lambda p: p["package"]),
+                      last_scan_day=day)
+        return 200, {"deployment": record}
+
+    def do_changes(self, dep, body, day):
+        record = self.deployments[dep]
+        record.update({k: v for k, v in body.items() if k != "day"})
+        return 200, {"deployment": record}
+
+    def do_plans(self, _, body, day):
+        conflict(day in self.planned, "already_planned")
+        upgrades = self.choose(day, body["slots"])
+        self.planned.add(day)
+        return 201, {"plan": dict(body, upgrades=upgrades)}
+
+    def choose(self, day, slots):
+        """Maximize immediate net risk removed for each pair, then across pairs."""
+        if not slots:
+            return []
+        weights = {aid: impact(a) for aid, a in self.advisories.items()}
+        offers = {}
+        choices = []
+        for dep in self.names:
+            record = self.deployments[dep]
+            if day % 7 not in record["windows"] or not self.open[dep]:
+                continue
+            for pkg, current in self.inventory[dep].items():
+                exposed = self.covered(pkg, current)
+                if not exposed:
+                    continue
+                pair = pkg, current
+                if pair not in offers:
+                    # Versions with identical coverage are interchangeable for today's loss.
+                    alternatives = {}
+                    for v in sorted(self.releases[pkg], key=version):
+                        if version(v) > version(current):
+                            target = self.covered(pkg, v)
+                            if exposed - target:
+                                alternatives.setdefault(target, v)
+                    offers[pair] = [(v, exposed - target,
+                                     sum(weights[a] for a in target - exposed))
+                                    for target, v in alternatives.items()]
+                best = None
+                for v, closed, introduced in offers[pair]:
+                    saved = sum(weights[a] * (5 if day > self.open[dep][a][1] else 1)
+                                for a in closed)
+                    rank = (-(saved - introduced) * record["criticality"], -len(closed),
+                            dep, pkg, version(v), v)
+                    if best is None or rank < best:
+                        best = rank
+                if best is not None:
+                    choices.append(best)
+        return [{"deployment_id": dep, "package": pkg, "version": v}
+                for _, _, dep, pkg, _, v in sorted(choices)[:slots]]
+
+    def totals(self):
+        if self.summary is None:
+            count = overdue = exploited = risk = 0
+            for dep, active in self.open.items():
+                criticality = self.deployments[dep]["criticality"]
+                count += len(active)
+                for aid, (_, due) in active.items():
+                    adv = self.advisories[aid]
+                    late = self.day > due
+                    overdue += late
+                    exploited += adv["exploited_day"] is not None
+                    risk += criticality * impact(adv) * (5 if late else 1)
+            self.summary = dict(day=self.day, open_exposures=count, overdue=overdue,
+                                exploited_open=exploited, risk=risk)
+        return self.summary
+
+    def exposures(self, team, query):
+        require(all(len(values) == 1 for values in query.values()))
+        selected = query.get("deployment_id", [None])[0]
+        if selected is not None:
+            self.check_path("deployment", selected, team)
+        limit = query.get("limit", ["100"])[0]
+        require(re.fullmatch(r"[0-9]+", limit) and len(limit.lstrip("0")) <= 3)
+        limit = int(limit.lstrip("0") or "0")
+        require(1 <= limit <= 500)
+        start = cursor = ""
+        if "after" in query:
+            parts = query["after"][0].split("/")
+            require(len(parts) == 2)
+            start, cursor = parts
+            identifier(start)
+            identifier(cursor)
+        rows = []
+        for dep in ([selected] if selected is not None else self.names):
+            if dep < start or (team and self.deployments[dep]["team_id"] != team):
+                continue
+            if dep not in self.order:
+                self.order[dep] = sorted(self.open[dep])
+            ids = self.order[dep]
+            offset = bisect_right(ids, cursor) if dep == start else 0
+            for aid in ids[offset:]:
+                if len(rows) == limit:
+                    return {"exposures": rows, "has_more": True}
+                adv = self.advisories[aid]
+                pkg = adv["package"]
+                opened, due = self.open[dep][aid]
+                rows.append(dict(deployment_id=dep, advisory_id=aid, package=pkg,
+                                 version=self.inventory[dep][pkg], opened_day=opened,
+                                 fix_by=due, exploited=adv["exploited_day"] is not None,
+                                 overdue=self.day > due))
+        return {"exposures": rows, "has_more": False}
