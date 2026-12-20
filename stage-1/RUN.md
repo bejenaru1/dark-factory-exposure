@@ -27,7 +27,7 @@ With Python 3.13 or later on the host, use a disposable instance on port 8080. B
 
 ```sh
 python test_api.py
-python load_check.py
+python load_check.py --dense
 docker kill --signal=KILL exposure-stage-1
 docker start exposure-stage-1
 curl --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:8080/health
@@ -39,5 +39,5 @@ For a fully isolated check, start an additional container without port mappings.
 ```sh
 docker run -d --name exposure-offline --network none --cpus=2 --memory=3g -e PORT=8431 exposure-stage-1
 docker exec -i exposure-offline python - < test_api.py
-docker exec -i exposure-offline python - < load_check.py
+docker exec -i exposure-offline python - --dense < load_check.py
 ```

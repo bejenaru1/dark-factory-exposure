@@ -1,6 +1,6 @@
 # Exposure stage 1 checklist
 
-- [ ] §§1–2. Self-contained HTTP service, Dockerfile, RUN.md, PORT, health and no runtime network dependency. Exercise 2 CPUs, 3 GiB, readiness under 60 s, 50 in flight, 1 s responses and 10 s reset/import at fleet scale. Persist every acknowledged write across abrupt restart.
+- [x] §§1–2. Self-contained HTTP service, Dockerfile, RUN.md, PORT, health and no runtime network dependency. Exercise 2 CPUs, 3 GiB, readiness under 60 s, 50 in flight, 1 s responses and 10 s reset/import at fleet scale. Persist every acknowledged write across abrupt restart.
 - [x] §3. Exact nonnegative integer days, highest successful day only, reject stale writes without effects. Validate ASCII identifiers, package names, strict three-part numeric versions and half-open, nullable, increasing ranges.
 - [x] §4. Validate every nested object and required field, reject extras, wrong types and malformed input. Structured errors. Order token, role, path visibility, body/key, retry, time, state.
 - [x] §4. Atomic reset validates unique nonempty tokens and IDs, team references, criticality 1–5, nonempty distinct weekdays 0–6. Clear history, day and all derived state.
@@ -13,4 +13,14 @@
 - [x] §11. Exact summary at accepted day including open, overdue and exploited counts and criticality × severity × exploited × overdue risk.
 - [x] §12. All seven mutations require a 1–200 character key. Caller-scoped replay of status and body including refusals before stale checks, path/body conflict, concurrency, rotation and restart.
 - [x] §13. Export and atomically restore complete history, tokens, day, plans, deadlines and retries. Reject altered or invalid imports without side effects.
-- [ ] Build and run tests, record assumptions and independent review handoff.
+- [x] Build and run tests, record assumptions and prepare independent review handoff.
+
+## Design and verification
+
+The HTTP adapter reads each body outside the lock. A single writer validates and applies a command while holding the same lock used for reads. The SQLite WAL commit precedes the response. NORMAL synchronization covers abrupt process and container termination with the host and disk intact. Host power loss was outside the test.
+
+Replay uses caller identity and canonical JSON, with object member order immaterial and array order preserved. Authentication and authorization precede key lookup. The archive contains the reset and length-framed commands, including refusals. SHA-256 checks the archive for corruption and every replayed response against the original before a transactional replacement. The checksum does not authenticate the sender. The test endpoints require a trusted environment. The importer bounds decompressed history at 512 MiB.
+
+The planner maximizes immediate risk removed, including penalties for new exposures. Ties prefer closing more exposures, then lower deployment and package IDs, then the earliest numeric release. It still fills slots when a fix has zero or negative net benefit. Weekday rankings expire on a change to any relevant state or when the next deadline passes. This policy makes no guarantee about optimal future loss.
+
+The offline Docker run used 2 CPUs and 3 GiB. Eight HTTP tests passed. The dense probe used 20 teams, 300 deployments with 30 packages each, 100 packages, 3,000 releases, 600 advisories, 54,000 open exposures and 180 plans of 1,000 upgrades. Across 4,142 regular requests p99 was 16.7 ms and maximum was 54.1 ms. The 50-write burst peaked at 28.5 ms. Reset took 11 ms and import took 1.503 s. After SIGKILL and restart the plan, refusal and entire journal fingerprints matched. The probe holds scans fixed to stress planning. It does not cover every possible scan history. Independent review and the external harness run separately.

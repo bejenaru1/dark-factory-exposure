@@ -37,6 +37,7 @@ class Fleet:
         self.open = {}
         self.order = {}
         self.planned = set()
+        self.rankings = {}
         self.summary = None
         self.names = []
         if initial is None:
@@ -67,6 +68,8 @@ class Fleet:
         status, response = getattr(self, "do_" + action)(name, body, day)
         self.day = day
         self.summary = None
+        if action not in ("plans", "tokens"):
+            self.rankings.clear()
         return status, response
 
     def do_tokens(self, _, body, day):
@@ -146,16 +149,27 @@ class Fleet:
 
     def do_plans(self, _, body, day):
         conflict(day in self.planned, "already_planned")
-        upgrades = self.choose(day, body["slots"])
+        slots = body["slots"]
+        weekday = day % 7
+        if slots:
+            # With unchanged inventory and advisories, weekday eligibility and
+            # the first newly overdue exposure are the only time dependencies.
+            cached = self.rankings.get(weekday)
+            if cached is None or (cached[0] is not None and day > cached[0]):
+                deadline_day = min((due for active in self.open.values()
+                                    for _, due in active.values() if due >= day), default=None)
+                self.rankings[weekday] = deadline_day, self.choose(day)
+            upgrades = self.rankings[weekday][1][:slots]
+        else:
+            upgrades = []
         self.planned.add(day)
         return 201, {"plan": dict(body, upgrades=upgrades)}
 
-    def choose(self, day, slots):
+    def choose(self, day):
         """Maximize immediate net risk removed for each pair, then across pairs."""
-        if not slots:
-            return []
         weights = {aid: impact(a) for aid, a in self.advisories.items()}
         offers = {}
+        decisions = {}
         choices = []
         for dep in self.names:
             record = self.deployments[dep]
@@ -177,18 +191,22 @@ class Fleet:
                     offers[pair] = [(v, exposed - target,
                                      sum(weights[a] for a in target - exposed))
                                     for target, v in alternatives.items()]
-                best = None
-                for v, closed, introduced in offers[pair]:
-                    saved = sum(weights[a] * (5 if day > self.open[dep][a][1] else 1)
-                                for a in closed)
-                    rank = (-(saved - introduced) * record["criticality"], -len(closed),
-                            dep, pkg, version(v), v)
-                    if best is None or rank < best:
-                        best = rank
-                if best is not None:
-                    choices.append(best)
+                if not offers[pair]:
+                    continue
+                # Criticality scales the entire score, so identical versions with
+                # the same late advisories can share one target calculation.
+                late = frozenset(a for a in exposed if day > self.open[dep][a][1])
+                group = pair, late
+                if group not in decisions:
+                    ranks = []
+                    for v, closed, introduced in offers[pair]:
+                        saved = sum(weights[a] * (5 if a in late else 1) for a in closed)
+                        ranks.append((introduced - saved, -len(closed), version(v), v))
+                    decisions[group] = min(ranks)
+                cost, count, _, v = decisions[group]
+                choices.append((cost * record["criticality"], count, dep, pkg, v))
         return [{"deployment_id": dep, "package": pkg, "version": v}
-                for _, _, dep, pkg, _, v in sorted(choices)[:slots]]
+                for _, _, dep, pkg, v in sorted(choices)[:1000]]
 
     def totals(self):
         if self.summary is None:
