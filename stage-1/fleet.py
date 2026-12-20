@@ -1,6 +1,6 @@
 """Fleet projection. Only the journal owner mutates this object, in request order."""
 from collections import defaultdict
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 import re
 
 from validation import conflict, identifier, known, require, version
@@ -20,6 +20,74 @@ def affected(advisory, installed):
 
 def impact(advisory):
     return advisory["severity"] * (10 if advisory["exploited_day"] is not None else 1)
+
+
+class Targets:
+    """Index the points in release order where a package's advisory set changes."""
+
+    def __init__(self, releases, advisories):
+        names = sorted(releases, key=version)
+        versions = [version(v) for v in names]
+        self.bits = {aid: 1 << n for n, aid in enumerate(advisories)}
+        self.weights = []
+        toggles = [0] * (len(names) + 1)
+        for aid, adv in advisories.items():
+            bit = self.bits[aid]
+            weight = impact(adv)
+            for i in range(weight.bit_length()):
+                if i == len(self.weights):
+                    self.weights.append(0)
+                if weight & (1 << i):
+                    self.weights[i] |= bit
+            spans = []
+            for r in adv["ranges"]:
+                lo, hi = r["introduced"], r["fixed"]
+                spans.append((bisect_left(versions, version(lo)) if lo else 0,
+                              bisect_left(versions, version(hi)) if hi else len(names)))
+            # Toggle only the previously uncovered part of overlapping spans.
+            end = 0
+            for lo, hi in sorted(spans):
+                start = max(lo, end)
+                if start < hi:
+                    toggles[start] ^= bit
+                    toggles[hi] ^= bit
+                    end = hi
+
+        self.coverage = {}
+        self.candidates = []
+        active = 0
+        for i, name in enumerate(names):
+            if i == 0 or toggles[i]:
+                active ^= toggles[i]
+                # Only the first release of a run can be the earliest fix.
+                self.candidates.append((self.risk(active), i, active, name))
+            self.coverage[name] = (i, active)
+        self.candidates.sort()
+
+    def risk(self, mask):
+        # Each plane holds the advisories with that bit set in their impact.
+        return sum((mask & plane).bit_count() << i for i, plane in enumerate(self.weights))
+
+    def best(self, current, late):
+        position, exposed = self.coverage[current]
+        best = None
+        for base, i, target, name in self.candidates:
+            if best is not None and base > best[0]:
+                break
+            if i <= position:
+                continue
+            closed = exposed & ~target
+            if not closed:
+                continue
+            # Retained late exposures keep their 5x weight. New ones start at 1x.
+            retained = late & target
+            cost = base + (4 * self.risk(retained) if retained else 0)
+            rank = cost, -closed.bit_count(), i, name
+            if best is None or rank < best:
+                best = rank
+        if best is not None:
+            cost, count, _, name = best
+            return cost - self.risk(exposed) - 4 * self.risk(late), count, name
 
 
 class Fleet:
@@ -88,7 +156,6 @@ class Fleet:
         released = self.releases[body["package"]]
         conflict(body["version"] in released, "already_released")
         released.add(body["version"])
-        self.covered(body["package"], body["version"])
         return 201, {"release": body}
 
     def covered(self, pkg, v):
@@ -167,8 +234,7 @@ class Fleet:
 
     def choose(self, day):
         """Maximize immediate net risk removed for each pair, then across pairs."""
-        weights = {aid: impact(a) for aid, a in self.advisories.items()}
-        offers = {}
+        targets = {}
         decisions = {}
         choices = []
         for dep in self.names:
@@ -179,31 +245,18 @@ class Fleet:
                 exposed = self.covered(pkg, current)
                 if not exposed:
                     continue
-                pair = pkg, current
-                if pair not in offers:
-                    # Versions with identical coverage are interchangeable for today's loss.
-                    alternatives = {}
-                    for v in sorted(self.releases[pkg], key=version):
-                        if version(v) > version(current):
-                            target = frozenset(self.covered(pkg, v))
-                            if exposed - target:
-                                alternatives.setdefault(target, v)
-                    offers[pair] = [(v, exposed - target,
-                                     sum(weights[a] for a in target - exposed))
-                                    for target, v in alternatives.items()]
-                if not offers[pair]:
-                    continue
+                if pkg not in targets:
+                    targets[pkg] = Targets(self.releases[pkg], self.by_package[pkg])
+                index = targets[pkg]
                 # Criticality scales the entire score, so identical versions with
                 # the same late advisories can share one target calculation.
-                late = frozenset(a for a in exposed if day > self.open[dep][a][1])
-                group = pair, late
+                late = sum(index.bits[a] for a in exposed if day > self.open[dep][a][1])
+                group = pkg, current, late
                 if group not in decisions:
-                    ranks = []
-                    for v, closed, introduced in offers[pair]:
-                        saved = sum(weights[a] * (5 if a in late else 1) for a in closed)
-                        ranks.append((introduced - saved, -len(closed), version(v), v))
-                    decisions[group] = min(ranks)
-                cost, count, _, v = decisions[group]
+                    decisions[group] = index.best(current, late)
+                if decisions[group] is None:
+                    continue
+                cost, count, v = decisions[group]
                 choices.append((cost * record["criticality"], count, dep, pkg, v))
         return [{"deployment_id": dep, "package": pkg, "version": v}
                 for _, _, dep, pkg, v in sorted(choices)[:1000]]
