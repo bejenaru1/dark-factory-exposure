@@ -1,6 +1,6 @@
 """Destructive fleet-scale HTTP probe. Run against a disposable test instance."""
 from concurrent.futures import ThreadPoolExecutor
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPException
 from hashlib import sha256
 from itertools import count
 from time import perf_counter, sleep
@@ -82,19 +82,31 @@ def populate():
     verify()
 
 
-if __name__ == "__main__":
+def wait_ready():
+    """Docker can accept a mapped connection before the service starts listening."""
     start = perf_counter()
-    while True:
+    deadline = start + 60
+    while (remaining := deadline - perf_counter()) > 0:
+        conn = HTTPConnection("127.0.0.1", port, timeout=min(remaining, 1))
         try:
-            call("/health")
-            break
-        except ConnectionRefusedError:
-            local.conn.close()
-            del local.conn
-            if perf_counter() - start > 60:
-                raise
-            sleep(0.05)
-    print("health wait", round(perf_counter()-start, 4))
+            conn.request("GET", "/health")
+            response = conn.getresponse()
+            payload = response.read()
+            if response.status == 200 and payload:
+                print("health wait", round(perf_counter()-start, 4))
+                return
+        except (OSError, HTTPException):
+            pass
+        finally:
+            conn.close()
+        sleep(0.05)
+    raise TimeoutError("service did not become healthy within 60 seconds")
+
+
+if __name__ == "__main__":
+    wait_ready()
+    if "--health" in sys.argv:
+        sys.exit(0)
     if "--verify" in sys.argv:
         verify()
     else:
