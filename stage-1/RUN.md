@@ -23,10 +23,11 @@ The SQLite journal lives at `/data/exposure.sqlite`. Restart the same container 
 
 ## Verification
 
-With Python 3.13 or later on the host, use a disposable instance on port 8080. The planner tests run locally. The API and load tests reset all service state.
+With Python 3.13 or later on the host, use a disposable instance on port 8080. The planner and journal tests run locally. The API and load tests reset all service state.
 
 ```sh
 python test_planner.py
+python test_journal.py
 python test_api.py
 python load_check.py --dense
 docker restart --timeout 0 exposure-stage-1
