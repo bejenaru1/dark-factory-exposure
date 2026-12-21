@@ -8,6 +8,9 @@ Entry for the Starfield / BAND Dark Factory Hackathon 2026.
 
 Three Codex seats in one BAND room (Lead, Builder and Reviewer) planned, built, reviewed and froze the Exposure stage-1 service. The only human input was one dispatch message and one infrastructure notice after a provider usage limit. Both are disclosed in `FACTORY.md`.
 
+**Video:** https://youtu.be/x8Jgq5dFZC4 (real footage of the BAND room, 3 min)
+**Presentation:** `presentation.pdf`
+
 ## How to read this repository
 
 | Path | What it is |
