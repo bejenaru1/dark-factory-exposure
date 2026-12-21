@@ -55,6 +55,14 @@ class Projection:
     def __init__(self, initial=None):
         self.fleet = Fleet(initial)
         self.retries = {}
+        self.release_ids = {}
+        self.catalog = []
+
+    def scan_key(self, body):
+        # A successful scan can refer only to immutable releases. Preserve
+        # order, and make any unknown release fail to match an earlier success.
+        return body["day"], tuple(self.release_ids.get((p["package"], p["version"]))
+                                  for p in body["packages"])
 
     def execute(self, caller, path, key, raw):
         action, name = route("POST", path, caller[0])
@@ -66,15 +74,22 @@ class Projection:
             require(key is not None and 1 <= len(key) <= 200)
             body = check.decode(raw)
             check.mutation(action, body)
-            fingerprint = sha256(encode(body)).digest()
             if prior is not None:
+                if action == "scans" and prior[2][0] == 200:
+                    fingerprint = self.scan_key(body)
+                else:
+                    fingerprint = sha256(encode(body)).digest()
                 conflict(prior[:2] != (path, fingerprint), "idempotency_key_reuse")
-                return prior[2], False
+                return prior[2], None
             result = reply(*self.fleet.write(action, name, body))
+            if action == "scans":
+                fingerprint = self.scan_key(body)
+            else:
+                fingerprint = sha256(encode(body)).digest()
         except Problem as error:
             result = reply(*error.response())
         if prior is not None or not key or len(key) > 200:
-            return result, False
+            return result, None
         # A refused unknown advisory may exist by the time the request is retried.
         if fingerprint is None:
             try:
@@ -82,7 +97,30 @@ class Projection:
             except (Problem, RecursionError):
                 fingerprint = sha256(raw).digest()
         self.retries[entry] = path, fingerprint, result
-        return result, True
+        if action == "releases" and result[0] == 201:
+            pair = body["package"], body["version"]
+            self.release_ids[pair] = len(self.catalog)
+            self.catalog.append(dict(package=pair[0], version=pair[1]))
+        if action == "scans" and result[0] == 200:
+            # The validated releases are immutable. Retain the original scan
+            # order for retry identity, even though its response is sorted.
+            return result, b"S" + encode([name, key, *fingerprint, signature(*result)])
+        header = encode([*caller, path, key, signature(*result)])
+        return result, header + b"\n" + raw
+
+    def restore_scan(self, record):
+        name, key, day, ids, expected = check.decode(record[1:])
+        caller = ("scanner", None)
+        require(type(name) is str and name in self.fleet.deployments)
+        require(type(key) is str and 1 <= len(key) <= 200 and (caller, key) not in self.retries)
+        check.number(day)
+        require(type(ids) is list)
+        require(all(type(i) is int and 0 <= i < len(self.catalog) for i in ids))
+        packages = [self.catalog[i] for i in ids]
+        require(len({p["package"] for p in packages}) == len(packages))
+        result = reply(*self.fleet.write("scans", name, dict(day=day, packages=packages)))
+        require(signature(*result) == expected)
+        self.retries[caller, key] = f"/deployments/{name}/scans", (day, tuple(ids)), result
 
 
 def restore(records):
@@ -94,12 +132,15 @@ def restore(records):
     check.reset(body)
     state = Projection(body)
     for record in iterator:
+        if record.startswith(b"S"):
+            state.restore_scan(record)
+            continue
         header, raw = record.split(b"\n", 1)
         role, team, path, key, expected = check.decode(header)
         caller = role, team
         require(caller in state.fleet.tokens and type(path) is str and type(key) is str)
-        response, fresh = state.execute(caller, path, key, raw)
-        require(fresh and signature(*response) == expected)
+        response, stored = state.execute(caller, path, key, raw)
+        require(stored is not None and signature(*response) == expected)
     return state
 
 
@@ -111,9 +152,29 @@ class Service:
         # WAL commits survive process/container kills. The host can flush them
         # together at checkpoint instead of serializing 50 concurrent fsyncs.
         self.db.execute("PRAGMA synchronous=NORMAL")
-        self.db.execute("PRAGMA wal_autocheckpoint=8192")
+        # A foreground checkpoint can stall unrelated requests on slow disks.
+        # The maintenance connection runs passive checkpoints concurrently.
+        self.db.execute("PRAGMA wal_autocheckpoint=0")
         self.db.execute("CREATE TABLE IF NOT EXISTS journal (seq INTEGER PRIMARY KEY, data BLOB)")
         self.state = restore(self.records())
+        if filename != ":memory:":
+            self.checkpoint_due = threading.Event()
+            self.commits = 0
+            threading.Thread(target=self.checkpoint, args=(filename,), daemon=True).start()
+
+    def checkpoint(self, filename):
+        db = sqlite3.connect(filename)
+        db.execute("PRAGMA synchronous=NORMAL")
+        while self.checkpoint_due.wait():
+            self.checkpoint_due.clear()
+            db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+
+    def schedule_checkpoint(self, force=False):
+        if hasattr(self, "checkpoint_due"):
+            self.commits += 1
+            if force or self.commits >= 2048:
+                self.commits = 0
+                self.checkpoint_due.set()
 
     def records(self):
         for row in self.db.execute("SELECT data FROM journal ORDER BY seq"):
@@ -125,6 +186,7 @@ class Service:
             self.db.execute("DELETE FROM journal")
             self.db.executemany("INSERT INTO journal(data) VALUES (?)", ((r,) for r in records))
         self.state = candidate
+        self.schedule_checkpoint(force=True)
         return 204, b""
 
     def export(self):
@@ -186,12 +248,12 @@ class Service:
         if scheme.lower() != "bearer" or caller is None:
             raise Problem(401, "unauthenticated")
         if method == "POST":
-            result, fresh = self.state.execute(caller, path, key, raw)
-            if fresh:
-                header = encode([*caller, path, key, signature(*result)])
+            result, record = self.state.execute(caller, path, key, raw)
+            if record is not None:
                 try:
                     with self.db:
-                        self.db.execute("INSERT INTO journal(data) VALUES (?)", (header + b"\n" + raw,))
+                        self.db.execute("INSERT INTO journal(data) VALUES (?)", (record,))
+                    self.schedule_checkpoint()
                 except sqlite3.Error:
                     # No other request can observe a write if persistence fails.
                     os._exit(1)

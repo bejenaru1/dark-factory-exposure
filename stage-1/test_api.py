@@ -198,6 +198,27 @@ class API(unittest.TestCase):
         self.err(409, "already_planned", "/plans", dict(day=7, slots=1))
         self.err(409, "token_taken", "/tokens", dict(day=7, role="feed", token="f"))
 
+    def test_scan_history_and_request_order_after_transfer(self):
+        path = "/deployments/d/scans"
+        early = dict(day=0, packages=[package(), package("0.0.0", "abc")])
+        self.err(409, "unknown_release", path, early, "s", "refused")
+        for item in early["packages"]:
+            self.call(201, "/releases", dict(day=0, **item), "f")
+        first = self.call(200, path, early, "s", "first")
+        self.assertEqual(first["deployment"]["packages"], early["packages"][::-1])
+        self.call(200, "/deployments/d/changes", dict(day=10, windows=[1], criticality=5))
+        latest = self.scan(10, None)
+        self.call(200, "/tokens", dict(day=11, role="scanner", token="fresh"))
+        doc = self.call(200, "/_test/export")
+        self.call(204, "/_test/reset", BASE)
+        self.call(204, "/_test/import", doc)
+        self.err(409, "unknown_release", path, early, "fresh", "refused")
+        self.assertEqual(first, self.call(200, path, early, "fresh", "first"))
+        reordered = dict(day=0, packages=early["packages"][::-1])
+        self.err(409, "idempotency_key_reuse", path, reordered, "fresh", "first")
+        self.assertEqual(latest, self.call(200, "/deployments/d"))
+        self.assertEqual(doc, self.call(200, "/_test/export"))
+
     def test_concurrent(self):
         with ThreadPoolExecutor(50) as pool:
             results = list(pool.map(lambda i: request("/releases", dict(day=0, **package()),
