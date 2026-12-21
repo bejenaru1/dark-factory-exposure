@@ -1,0 +1,15 @@
+{
+  "workspace": "C:\\Users\\alexa\\dark-factory\\band-work\\result",
+  "sessions": 3,
+  "models": {
+    "gpt-6.3-astra": {
+      "input": 969307,
+      "cache_write": 0,
+      "cache_read": 56509859,
+      "output": 133823,
+      "first": "2026-12-20T18:34:17.412Z",
+      "last": "2026-12-21T11:35:15.879Z",
+      "sessions": 3
+    }
+  }
+}
